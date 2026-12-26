@@ -1,0 +1,99 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
+
+	db "github.com/Gerardo8943/moondune/backend/db/sqlc"
+	"github.com/Gerardo8943/moondune/backend/internal/api"
+	"github.com/Gerardo8943/moondune/backend/internal/config"
+	"github.com/Gerardo8943/moondune/backend/internal/conjunction"
+	"github.com/Gerardo8943/moondune/backend/internal/propagator"
+	"github.com/Gerardo8943/moondune/backend/internal/tle"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	cfg := config.Load()
+	if cfg.DatabaseURL == "" {
+		log.Fatal("DATABASE_URL is required")
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	pool, err := pgxpool.New(ctx, cfg.DatabaseURL)
+	if err != nil {
+		log.Fatalf("failed to create db pool: %v", err)
+	}
+	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		log.Fatalf("failed to ping database: %v", err)
+	}
+
+	queries := db.New(pool)
+
+	items, source, err := tle.FetchOrFallback(ctx, cfg.TLEURL, cfg.TLESeedPath, "PAYLOAD")
+	if err != nil {
+		log.Fatalf("failed to load TLE catalog: %v", err)
+	}
+	if err := tle.SyncToDB(ctx, queries, items); err != nil {
+		log.Fatalf("failed to sync TLE catalog to db: %v", err)
+	}
+	log.Printf("loaded %d satellites from %s", len(items), source)
+
+	detector := conjunction.NewDetector(queries, 10.0, 25.0)
+	engine := propagator.NewEngine(items, time.Second)
+	engine.SetOnTick(func(snap propagator.Snapshot) {
+		tickCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		defer cancel()
+
+		_, active, evalErr := detector.EvaluateTick(tickCtx, snap)
+		if evalErr != nil {
+			log.Printf("conjunction check error: %v", evalErr)
+			return
+		}
+		if len(active) > 0 {
+			log.Printf("detected %d active conjunction(s)", len(active))
+		}
+	})
+	engine.Start(ctx)
+
+	tle.StartPeriodicRefresh(ctx, 6*time.Hour, cfg.TLEURL, cfg.TLESeedPath, queries, func(updated []tle.LoadedTLE, src string, syncErr error) {
+		if syncErr != nil {
+			log.Printf("periodic TLE refresh failed: %v", syncErr)
+			return
+		}
+		engine.UpdateCatalog(updated)
+		log.Printf("refreshed %d satellites from %s", len(updated), src)
+	})
+
+	srv := &http.Server{
+		Addr:         ":" + cfg.Port,
+		Handler:      api.NewRouter(pool, queries, engine),
+		ReadTimeout:  10 * time.Second,
+		WriteTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		log.Printf("moondune backend listening on :%s", cfg.Port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Println("shutting down server...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("graceful shutdown error: %v", err)
+	}
+}
