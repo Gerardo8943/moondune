@@ -53,6 +53,26 @@ func TestFindClosePairsMatchesBruteForce(t *testing.T) {
 	}
 }
 
+func TestDockedModulesAreIgnored(t *testing.T) {
+	detector := NewDetector(nil, 10.0, 25.0)
+	snap := propagator.Snapshot{
+		Timestamp: time.Now().UTC(),
+		Positions: []propagator.SatPosition{
+			// Two docked modules of the same station: ~0.02 km apart, identical velocity.
+			{NoradID: 25544, Name: "ISS (ZARYA)", X: 6800.00, Y: 0, Z: 0, VX: 7.66, VY: 0, VZ: 0},
+			{NoradID: 49044, Name: "ISS (NAUKA)", X: 6800.02, Y: 0, Z: 0, VX: 7.66, VY: 0, VZ: 0},
+		},
+	}
+
+	res, err := detector.EvaluateTick(context.Background(), snap)
+	if err != nil {
+		t.Fatalf("EvaluateTick failed: %v", err)
+	}
+	if len(res.Active) != 0 || res.DockedIgnored != 1 {
+		t.Fatalf("expected docked pair to be ignored, got active=%d dockedIgnored=%d", len(res.Active), res.DockedIgnored)
+	}
+}
+
 func TestDemoOverrideTriggersAndExpires(t *testing.T) {
 	detector := NewDetector(nil, 10.0, 25.0)
 	now := time.Now().UTC()
@@ -66,32 +86,32 @@ func TestDemoOverrideTriggersAndExpires(t *testing.T) {
 	}
 
 	// Before demo injection: far apart -> 0 pairs.
-	_, active, err := detector.EvaluateTick(context.Background(), snap)
+	res, err := detector.EvaluateTick(context.Background(), snap)
 	if err != nil {
 		t.Fatalf("EvaluateTick failed: %v", err)
 	}
-	if len(active) != 0 {
-		t.Fatalf("expected 0 active pairs before demo, got %d", len(active))
+	if len(res.Active) != 0 {
+		t.Fatalf("expected 0 active pairs before demo, got %d", len(res.Active))
 	}
 
 	// Inject demo for 30s at 3.5 km distance.
 	detector.InjectDemo(25544, 48274, 3.5, 30*time.Second)
-	_, active, err = detector.EvaluateTick(context.Background(), snap)
+	res, err = detector.EvaluateTick(context.Background(), snap)
 	if err != nil {
 		t.Fatalf("EvaluateTick failed: %v", err)
 	}
-	if len(active) != 1 || !active[0].IsDemo || math.Abs(active[0].DistanceKm-3.5) > 0.01 {
-		t.Fatalf("unexpected active pairs during demo: %+v", active)
+	if len(res.Active) != 1 || !res.Active[0].IsDemo || math.Abs(res.Active[0].DistanceKm-3.5) > 0.01 {
+		t.Fatalf("unexpected active pairs during demo: %+v", res.Active)
 	}
 
 	// Simulate tick after expiration -> 0 pairs again.
 	snapExpired := snap
 	snapExpired.Timestamp = now.Add(35 * time.Second)
-	_, active, err = detector.EvaluateTick(context.Background(), snapExpired)
+	res, err = detector.EvaluateTick(context.Background(), snapExpired)
 	if err != nil {
 		t.Fatalf("EvaluateTick failed: %v", err)
 	}
-	if len(active) != 0 {
-		t.Fatalf("expected 0 active pairs after demo expiration, got %d", len(active))
+	if len(res.Active) != 0 {
+		t.Fatalf("expected 0 active pairs after demo expiration, got %d", len(res.Active))
 	}
 }

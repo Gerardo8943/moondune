@@ -14,6 +14,7 @@ import (
 	"github.com/Gerardo8943/moondune/backend/internal/config"
 	"github.com/Gerardo8943/moondune/backend/internal/conjunction"
 	"github.com/Gerardo8943/moondune/backend/internal/propagator"
+	"github.com/Gerardo8943/moondune/backend/internal/sse"
 	"github.com/Gerardo8943/moondune/backend/internal/tle"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -48,20 +49,28 @@ func main() {
 	}
 	log.Printf("loaded %d satellites from %s", len(items), source)
 
+	hub := sse.NewHub()
 	detector := conjunction.NewDetector(queries, 10.0, 25.0)
 	engine := propagator.NewEngine(items, time.Second)
 	engine.SetOnTick(func(snap propagator.Snapshot) {
-		tickCtx, cancel := context.WithTimeout(ctx, 900*time.Millisecond)
+		tickCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		defer cancel()
 
-		_, active, evalErr := detector.EvaluateTick(tickCtx, snap)
+		res, evalErr := detector.EvaluateTick(tickCtx, snap)
 		if evalErr != nil {
 			log.Printf("conjunction check error: %v", evalErr)
 			return
 		}
-		if len(active) > 0 {
-			log.Printf("detected %d active conjunction(s)", len(active))
+		if res.NewAlerts > 0 {
+			log.Printf("NEW conjunction alert(s): %d (active=%d, docked_ignored=%d)", res.NewAlerts, len(res.Active), res.DockedIgnored)
 		}
+
+		frame, frameErr := sse.BuildTickEvent(snap.Timestamp, res.Positions, res.Active)
+		if frameErr != nil {
+			log.Printf("SSE frame build error: %v", frameErr)
+			return
+		}
+		hub.Broadcast(frame)
 	})
 	engine.Start(ctx)
 
@@ -75,10 +84,10 @@ func main() {
 	})
 
 	srv := &http.Server{
-		Addr:         ":" + cfg.Port,
-		Handler:      api.NewRouter(pool, queries, engine),
-		ReadTimeout:  10 * time.Second,
-		WriteTimeout: 10 * time.Second,
+		Addr:              ":" + cfg.Port,
+		Handler:           api.NewRouter(cfg, pool, queries, engine, detector, hub),
+		ReadHeaderTimeout: 5 * time.Second,
+		// WriteTimeout is intentionally omitted so long-lived SSE streams stay open.
 	}
 
 	go func() {

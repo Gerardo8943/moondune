@@ -10,6 +10,12 @@ import (
 	"github.com/Gerardo8943/moondune/backend/internal/propagator"
 )
 
+const (
+	dockedMaxDistanceKm    = 2.0
+	dockedMaxRelVelocityKm = 0.05
+	dbHeartbeatInterval    = 10 * time.Second
+)
+
 // ActivePair describes an active close approach detected on the latest tick.
 type ActivePair struct {
 	AlertID        int64   `json:"alert_id"`
@@ -20,11 +26,25 @@ type ActivePair struct {
 	IsDemo         bool    `json:"is_demo"`
 }
 
+// EvaluateResult summarizes one 1Hz conjunction check tick.
+type EvaluateResult struct {
+	Positions     []propagator.SatPosition
+	Active        []ActivePair
+	NewAlerts     int
+	DockedIgnored int
+}
+
 type demoOverride struct {
 	SatA       int32
 	SatB       int32
 	DistanceKm float64
 	ExpiresAt  time.Time
+}
+
+type cachedAlert struct {
+	AlertID       int64
+	MinDistanceKm float64
+	LastSyncedAt  time.Time
 }
 
 // Detector evaluates each propagation snapshot for close approaches and persists alerts.
@@ -33,9 +53,10 @@ type Detector struct {
 	thresholdKm float64
 	cellSizeKm  float64
 
-	mu          sync.RWMutex
-	demo        *demoOverride
-	activePairs []ActivePair
+	mu           sync.RWMutex
+	demo         *demoOverride
+	activePairs  []ActivePair
+	activeByPair map[[2]int32]cachedAlert
 }
 
 // NewDetector creates a conjunction detector with the given distance threshold and grid cell size.
@@ -47,9 +68,10 @@ func NewDetector(queries *db.Queries, thresholdKm, cellSizeKm float64) *Detector
 		cellSizeKm = 25.0
 	}
 	return &Detector{
-		queries:     queries,
-		thresholdKm: thresholdKm,
-		cellSizeKm:  cellSizeKm,
+		queries:      queries,
+		thresholdKm:  thresholdKm,
+		cellSizeKm:   cellSizeKm,
+		activeByPair: make(map[[2]int32]cachedAlert),
 	}
 }
 
@@ -77,12 +99,21 @@ func (d *Detector) InjectDemo(satA, satB int32, distanceKm float64, duration tim
 	return expiresAt
 }
 
-// EvaluateTick runs the spatial grid on a snapshot, persists new/ongoing alerts, and returns active pairs.
-func (d *Detector) EvaluateTick(ctx context.Context, snap propagator.Snapshot) ([]propagator.SatPosition, []ActivePair, error) {
+// isDockedPair returns true when two objects are co-located (<100m apart) with virtually zero
+// relative velocity, which indicates docked modules of the same spacecraft (e.g., ISS + Nauka/Poisk).
+func isDockedPair(distanceKm, relVelocityKms float64) bool {
+	return distanceKm < dockedMaxDistanceKm && relVelocityKms < dockedMaxRelVelocityKm
+}
+
+// EvaluateTick runs the spatial grid on a snapshot, persists new/ongoing alerts, and ignores docked modules.
+func (d *Detector) EvaluateTick(ctx context.Context, snap propagator.Snapshot) (EvaluateResult, error) {
 	positions, demoPairs := d.applyDemoOverride(snap.Positions, snap.Timestamp)
 	candidates := FindClosePairs(positions, d.thresholdKm, d.cellSizeKm)
 
 	active := make([]ActivePair, 0, len(candidates))
+	newAlerts := 0
+	dockedIgnored := 0
+
 	for _, cand := range candidates {
 		a := positions[cand.IndexA]
 		b := positions[cand.IndexB]
@@ -96,33 +127,60 @@ func (d *Detector) EvaluateTick(ctx context.Context, snap propagator.Snapshot) (
 		}
 		isDemo := demoPairs[[2]int32{satA, satB}]
 
+		if !isDemo && isDockedPair(cand.DistanceKm, cand.RelVelocityKms) {
+			dockedIgnored++
+			continue
+		}
+
 		var alertID int64
 		if d.queries != nil {
-			row, err := d.queries.UpsertActiveConjunctionAlert(ctx, db.UpsertActiveConjunctionAlertParams{
-				SatANoradID:    satA,
-				SatBNoradID:    satB,
-				MinDistanceKm:  cand.DistanceKm,
-				ThresholdKm:    d.thresholdKm,
-				RelVelocityKms: cand.RelVelocityKms,
-				IsDemo:         isDemo,
-			})
-			if err != nil {
-				return positions, nil, fmt.Errorf("upsert conjunction alert (%d, %d): %w", satA, satB, err)
-			}
-			alertID = row.ID
+			pairKey := [2]int32{satA, satB}
+			d.mu.RLock()
+			cached, exists := d.activeByPair[pairKey]
+			d.mu.RUnlock()
 
-			if row.Inserted {
-				action := "created"
-				note := fmt.Sprintf("Initial distance %.2f km (threshold %.2f km)", cand.DistanceKm, d.thresholdKm)
-				if isDemo {
-					action = "demo_injected"
-				}
-				_ = d.queries.InsertAuditLog(ctx, db.InsertAuditLogParams{
-					AlertID: alertID,
-					Action:  action,
-					Actor:   "system",
-					Note:    note,
+			needsDBSync := !exists ||
+				cand.DistanceKm < cached.MinDistanceKm-0.05 ||
+				snap.Timestamp.Sub(cached.LastSyncedAt) >= dbHeartbeatInterval
+
+			if needsDBSync {
+				row, err := d.queries.UpsertActiveConjunctionAlert(ctx, db.UpsertActiveConjunctionAlertParams{
+					SatANoradID:    satA,
+					SatBNoradID:    satB,
+					MinDistanceKm:  cand.DistanceKm,
+					ThresholdKm:    d.thresholdKm,
+					RelVelocityKms: cand.RelVelocityKms,
+					IsDemo:         isDemo,
 				})
+				if err != nil {
+					return EvaluateResult{Positions: positions}, fmt.Errorf("upsert conjunction alert (%d, %d): %w", satA, satB, err)
+				}
+				alertID = row.ID
+
+				d.mu.Lock()
+				d.activeByPair[pairKey] = cachedAlert{
+					AlertID:       row.ID,
+					MinDistanceKm: row.MinDistanceKm,
+					LastSyncedAt:  snap.Timestamp,
+				}
+				d.mu.Unlock()
+
+				if row.Inserted {
+					newAlerts++
+					action := "created"
+					note := fmt.Sprintf("Initial distance %.2f km (threshold %.2f km)", cand.DistanceKm, d.thresholdKm)
+					if isDemo {
+						action = "demo_injected"
+					}
+					_ = d.queries.InsertAuditLog(ctx, db.InsertAuditLogParams{
+						AlertID: alertID,
+						Action:  action,
+						Actor:   "system",
+						Note:    note,
+					})
+				}
+			} else {
+				alertID = cached.AlertID
 			}
 		}
 
@@ -136,11 +194,26 @@ func (d *Detector) EvaluateTick(ctx context.Context, snap propagator.Snapshot) (
 		})
 	}
 
+	seen := make(map[[2]int32]struct{}, len(active))
+	for _, ap := range active {
+		seen[[2]int32{ap.SatA, ap.SatB}] = struct{}{}
+	}
+
 	d.mu.Lock()
+	for k := range d.activeByPair {
+		if _, ok := seen[k]; !ok {
+			delete(d.activeByPair, k)
+		}
+	}
 	d.activePairs = active
 	d.mu.Unlock()
 
-	return positions, active, nil
+	return EvaluateResult{
+		Positions:     positions,
+		Active:        active,
+		NewAlerts:     newAlerts,
+		DockedIgnored: dockedIgnored,
+	}, nil
 }
 
 // ActivePairs returns the close pairs detected in the most recent tick.
