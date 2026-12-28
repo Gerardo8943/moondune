@@ -2,16 +2,24 @@ package config
 
 import (
 	"os"
+	"strings"
 
 	"github.com/joho/godotenv"
 )
+
+var defaultTLEURLs = []string{
+	"https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle",
+	"https://celestrak.org/NORAD/elements/gp.php?GROUP=visual&FORMAT=tle",
+	"https://celestrak.org/NORAD/elements/gp.php?GROUP=iridium-33-debris&FORMAT=tle",
+	"https://celestrak.org/NORAD/elements/gp.php?GROUP=cosmos-2251-debris&FORMAT=tle",
+}
 
 type Config struct {
 	Port           string
 	DatabaseURL    string
 	DemoToken      string
 	EnableDemoMode bool
-	TLEURL         string
+	TLEURLs        []string
 	TLESeedPath    string
 }
 
@@ -23,10 +31,7 @@ func Load() Config {
 		port = "8080"
 	}
 
-	tleURL := os.Getenv("TLE_URL")
-	if tleURL == "" {
-		tleURL = "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle"
-	}
+	tleURLs := parseTLEURLs(os.Getenv("TLE_URLS"), os.Getenv("TLE_URL"))
 
 	tleSeedPath := os.Getenv("TLE_SEED_PATH")
 	if tleSeedPath == "" {
@@ -38,7 +43,25 @@ func Load() Config {
 		DatabaseURL:    os.Getenv("DATABASE_URL"),
 		DemoToken:      os.Getenv("DEMO_TOKEN"),
 		EnableDemoMode: os.Getenv("ENABLE_DEMO_MODE") == "true",
-		TLEURL:         tleURL,
+		TLEURLs:        tleURLs,
 		TLESeedPath:    tleSeedPath,
 	}
+}
+
+func parseTLEURLs(multi, single string) []string {
+	if strings.TrimSpace(multi) != "" {
+		var out []string
+		for _, part := range strings.Split(multi, ",") {
+			if trimmed := strings.TrimSpace(part); trimmed != "" {
+				out = append(out, trimmed)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	if strings.TrimSpace(single) != "" {
+		return []string{strings.TrimSpace(single)}
+	}
+	return append([]string(nil), defaultTLEURLs...)
 }

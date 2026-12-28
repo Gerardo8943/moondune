@@ -40,17 +40,20 @@ func main() {
 
 	queries := db.New(pool)
 
-	items, source, err := tle.FetchOrFallback(ctx, cfg.TLEURL, cfg.TLESeedPath, "PAYLOAD")
+	items, source, err := tle.FetchManyOrFallback(ctx, cfg.TLEURLs, cfg.TLESeedPath)
 	if err != nil {
 		log.Fatalf("failed to load TLE catalog: %v", err)
 	}
-	if err := tle.SyncToDB(ctx, queries, items); err != nil {
+	if err := tle.SyncToDB(ctx, pool, queries, items); err != nil {
 		log.Fatalf("failed to sync TLE catalog to db: %v", err)
 	}
-	log.Printf("loaded %d satellites from %s", len(items), source)
+	log.Printf("loaded %d orbital objects from %s", len(items), source)
 
 	hub := sse.NewHub()
 	detector := conjunction.NewDetector(queries, 10.0, 25.0)
+	if err := detector.HydrateActive(ctx); err != nil {
+		log.Printf("warning: failed to hydrate open alerts: %v", err)
+	}
 	engine := propagator.NewEngine(items, time.Second)
 	engine.SetOnTick(func(snap propagator.Snapshot) {
 		tickCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -74,7 +77,7 @@ func main() {
 	})
 	engine.Start(ctx)
 
-	tle.StartPeriodicRefresh(ctx, 6*time.Hour, cfg.TLEURL, cfg.TLESeedPath, queries, func(updated []tle.LoadedTLE, src string, syncErr error) {
+	tle.StartPeriodicRefresh(ctx, 6*time.Hour, cfg.TLEURLs, cfg.TLESeedPath, pool, queries, func(updated []tle.LoadedTLE, src string, syncErr error) {
 		if syncErr != nil {
 			log.Printf("periodic TLE refresh failed: %v", syncErr)
 			return

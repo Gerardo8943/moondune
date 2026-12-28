@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { eciToScene, gmstRadians, TYPE_COLORS } from "@/lib/coords";
+import { buildContinentLinePositions, loadWorldGeo } from "@/lib/geo";
 import type { ObjectTypeCode, TickPayload } from "@/lib/types";
 
 const MAX_SATELLITES = 5000;
@@ -13,6 +14,7 @@ const SELECTED_COLOR = new THREE.Color("#E2E8F0");
 interface OrbitCanvasProps {
   latestTickRef: React.RefObject<TickPayload | null>;
   selectedNoradId: number | null;
+  orbitPaths: Array<{ points: [number, number, number][]; color: string }>;
   visibleTypes: Record<ObjectTypeCode, boolean>;
   onSelectSatellite: (noradId: number | null) => void;
 }
@@ -20,11 +22,13 @@ interface OrbitCanvasProps {
 export function OrbitCanvas({
   latestTickRef,
   selectedNoradId,
+  orbitPaths,
   visibleTypes,
   onSelectSatellite,
 }: OrbitCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const selectedRef = useRef<number | null>(selectedNoradId);
+  const orbitPathsRef = useRef(orbitPaths);
   const visibleTypesRef = useRef<Record<ObjectTypeCode, boolean>>(visibleTypes);
   const onSelectRef = useRef(onSelectSatellite);
   const forceRedrawRef = useRef(false);
@@ -33,6 +37,11 @@ export function OrbitCanvas({
     selectedRef.current = selectedNoradId;
     forceRedrawRef.current = true;
   }, [selectedNoradId]);
+
+  useEffect(() => {
+    orbitPathsRef.current = orbitPaths;
+    forceRedrawRef.current = true;
+  }, [orbitPaths]);
 
   useEffect(() => {
     visibleTypesRef.current = visibleTypes;
@@ -84,18 +93,43 @@ export function OrbitCanvas({
 
     // Earth group rotates by GMST under ECI satellite coordinates.
     const earthGroup = new THREE.Group();
-    const earthGeo = new THREE.SphereGeometry(1, 48, 36);
-    const earthMat = new THREE.MeshBasicMaterial({ color: "#090E16" });
+    const earthGeo = new THREE.SphereGeometry(1, 64, 48);
+    // Smooth, slightly lighter oceanic slate so the globe silhouette clearly separates from #05070A space.
+    const earthMat = new THREE.MeshBasicMaterial({ color: "#111B2B" });
     earthGroup.add(new THREE.Mesh(earthGeo, earthMat));
 
-    const gridGeo = new THREE.SphereGeometry(1.002, 24, 16);
-    const gridMat = new THREE.MeshBasicMaterial({
-      color: "#1A2332",
-      wireframe: true,
+    // Crisp outer horizon ring separating Earth's limb from deep space without surface clutter.
+    const limbGeo = new THREE.SphereGeometry(1.012, 48, 36);
+    const limbMat = new THREE.MeshBasicMaterial({
+      color: "#1E3048",
       transparent: true,
-      opacity: 0.7,
+      opacity: 0.35,
+      side: THREE.BackSide,
     });
-    earthGroup.add(new THREE.Mesh(gridGeo, gridMat));
+    earthGroup.add(new THREE.Mesh(limbGeo, limbMat));
+
+    const continentsGeo = new THREE.BufferGeometry();
+    const continentsMat = new THREE.LineBasicMaterial({
+      color: "#00FF66",
+      transparent: true,
+      opacity: 0.42,
+    });
+    const continentsLines = new THREE.LineSegments(continentsGeo, continentsMat);
+    earthGroup.add(continentsLines);
+
+    let disposed = false;
+    loadWorldGeo()
+      .then((geo) => {
+        if (disposed) return;
+        const linePositions = buildContinentLinePositions(geo, 1.004);
+        continentsGeo.setAttribute(
+          "position",
+          new THREE.BufferAttribute(linePositions, 3)
+        );
+      })
+      .catch(() => {
+        // Keep wireframe globe if continent outline fails to load.
+      });
 
     const equatorGeo = new THREE.RingGeometry(1.005, 1.008, 64);
     const equatorMat = new THREE.MeshBasicMaterial({
@@ -125,6 +159,11 @@ export function OrbitCanvas({
     const hazardLines = new THREE.LineSegments(hazardLineGeo, hazardLineMat);
     hazardLines.frustumCulled = false;
     scene.add(hazardLines);
+
+    // Group holding predicted orbital path rings for selected target / conjunction pair.
+    const orbitGroup = new THREE.Group();
+    scene.add(orbitGroup);
+    let lastOrbitRef: typeof orbitPaths | null = null;
 
     const palette: Record<ObjectTypeCode, THREE.Color> = {
       0: new THREE.Color(TYPE_COLORS[0]),
@@ -250,6 +289,39 @@ export function OrbitCanvas({
         );
       }
 
+      if (orbitPathsRef.current !== lastOrbitRef) {
+        lastOrbitRef = orbitPathsRef.current;
+        for (const child of orbitGroup.children) {
+          const line = child as THREE.Line;
+          line.geometry.dispose();
+          (line.material as THREE.Material).dispose();
+        }
+        orbitGroup.clear();
+
+        for (const path of lastOrbitRef) {
+          if (path.points.length < 2) continue;
+          const verts = new Float32Array(path.points.length * 3);
+          for (let i = 0; i < path.points.length; i++) {
+            const [sx, sy, sz] = eciToScene(
+              path.points[i][0],
+              path.points[i][1],
+              path.points[i][2]
+            );
+            verts[i * 3] = sx;
+            verts[i * 3 + 1] = sy;
+            verts[i * 3 + 2] = sz;
+          }
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute("position", new THREE.BufferAttribute(verts, 3));
+          const mat = new THREE.LineBasicMaterial({
+            color: path.color,
+            transparent: true,
+            opacity: 0.72,
+          });
+          orbitGroup.add(new THREE.Line(geo, mat));
+        }
+      }
+
       controls.update();
       renderer.render(scene, camera);
     };
@@ -257,6 +329,7 @@ export function OrbitCanvas({
     animate();
 
     return () => {
+      disposed = true;
       cancelAnimationFrame(rafId);
       resizeObserver.disconnect();
       renderer.domElement.removeEventListener("pointerdown", handlePointerDown);
@@ -266,14 +339,21 @@ export function OrbitCanvas({
       starsMat.dispose();
       earthGeo.dispose();
       earthMat.dispose();
-      gridGeo.dispose();
-      gridMat.dispose();
+      limbGeo.dispose();
+      limbMat.dispose();
+      continentsGeo.dispose();
+      continentsMat.dispose();
       equatorGeo.dispose();
       equatorMat.dispose();
       satGeo.dispose();
       satMat.dispose();
       hazardLineGeo.dispose();
       hazardLineMat.dispose();
+      for (const child of orbitGroup.children) {
+        const line = child as THREE.Line;
+        line.geometry.dispose();
+        (line.material as THREE.Material).dispose();
+      }
       renderer.dispose();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);

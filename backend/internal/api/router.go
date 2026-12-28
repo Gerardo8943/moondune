@@ -21,7 +21,7 @@ func NewRouter(
 	hub *sse.Hub,
 ) http.Handler {
 	mux := http.NewServeMux()
-	satHandler := NewSatellitesHandler(queries)
+	satHandler := NewSatellitesHandler(queries, engine)
 	alertsHandler := NewAlertsHandler(queries)
 	demoHandler := NewDemoHandler(cfg, engine, detector)
 	streamHandler := NewStreamHandler(hub, engine, detector)
@@ -29,6 +29,7 @@ func NewRouter(
 	mux.Handle("GET /api/v1/health", NewHealthHandler(pool, engine))
 	mux.HandleFunc("GET /api/v1/satellites", satHandler.List)
 	mux.HandleFunc("GET /api/v1/satellites/{noradId}", satHandler.GetByID)
+	mux.HandleFunc("GET /api/v1/satellites/{noradId}/orbit", satHandler.GetOrbit)
 
 	mux.HandleFunc("GET /api/v1/alerts", alertsHandler.List)
 	mux.HandleFunc("PATCH /api/v1/alerts/{id}", alertsHandler.Transition)

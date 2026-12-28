@@ -29,6 +29,14 @@ export async function fetchSatellites(limit = 500, offset = 0) {
   );
 }
 
+export async function fetchSatelliteOrbit(noradId: number) {
+  return requestJSON<{
+    norad_id: number;
+    period_min: number;
+    points: [number, number, number][];
+  }>(`/api/v1/satellites/${noradId}/orbit`);
+}
+
 export async function fetchAlerts(status: AlertStatus | "" = "") {
   const query = status ? `?status=${status}` : "";
   return requestJSON<{ items: ConjunctionAlert[]; count: number }>(

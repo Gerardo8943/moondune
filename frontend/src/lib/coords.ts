@@ -12,7 +12,7 @@ export const TYPE_LABELS: Record<ObjectTypeCode, SatelliteCatalogItem["object_ty
 export const TYPE_COLORS: Record<ObjectTypeCode, string> = {
   0: "#00FF66", // Nominal / active payload phosphor green
   1: "#FFB000", // Debris caution amber
-  2: "#FFB000", // Rocket body caution amber
+  2: "#FF4DFF", // Rocket body tactical magenta/fuchsia
   3: "#475569", // Unknown muted slate
 };
 
@@ -49,4 +49,21 @@ export function gmstRadians(isoTs: string): number {
   const gmstDeg = (280.46061837 + 360.98564736629 * d) % 360;
   const normalized = gmstDeg < 0 ? gmstDeg + 360 : gmstDeg;
   return (normalized * Math.PI) / 180;
+}
+
+/**
+ * Converts ECI coordinates (km) at timestamp isoTs to geographic latitude/longitude (degrees).
+ */
+export function eciToLatLon(
+  xKm: number,
+  yKm: number,
+  zKm: number,
+  isoTs: string
+): { lat: number; lon: number } {
+  const rXY = Math.hypot(xKm, yKm);
+  const lat = (Math.atan2(zKm, rXY) * 180) / Math.PI;
+  const raRad = Math.atan2(yKm, xKm);
+  const lonRad = raRad - gmstRadians(isoTs);
+  const lonDeg = (((lonRad * 180) / Math.PI) % 360 + 540) % 360 - 180;
+  return { lat, lon: lonDeg };
 }

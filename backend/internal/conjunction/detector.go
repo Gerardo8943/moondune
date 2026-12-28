@@ -75,6 +75,31 @@ func NewDetector(queries *db.Queries, thresholdKm, cellSizeKm float64) *Detector
 	}
 }
 
+// HydrateActive loads existing open alerts from PostgreSQL so stale alerts auto-resolve if separated.
+func (d *Detector) HydrateActive(ctx context.Context) error {
+	if d.queries == nil {
+		return nil
+	}
+	rows, err := d.queries.ListAlerts(ctx, db.ListAlertsParams{
+		Column1: "open",
+		Limit:   200,
+	})
+	if err != nil {
+		return err
+	}
+
+	d.mu.Lock()
+	for _, r := range rows {
+		d.activeByPair[[2]int32{r.SatANoradID, r.SatBNoradID}] = cachedAlert{
+			AlertID:       r.ID,
+			MinDistanceKm: r.MinDistanceKm,
+			LastSyncedAt:  r.LastSeenAt.Time,
+		}
+	}
+	d.mu.Unlock()
+	return nil
+}
+
 // InjectDemo temporarily places two satellites within distanceKm of each other so the real detector triggers.
 func (d *Detector) InjectDemo(satA, satB int32, distanceKm float64, duration time.Duration) time.Time {
 	if satA > satB {
@@ -199,14 +224,32 @@ func (d *Detector) EvaluateTick(ctx context.Context, snap propagator.Snapshot) (
 		seen[[2]int32{ap.SatA, ap.SatB}] = struct{}{}
 	}
 
+	var separated []cachedAlert
 	d.mu.Lock()
-	for k := range d.activeByPair {
+	for k, cached := range d.activeByPair {
 		if _, ok := seen[k]; !ok {
+			separated = append(separated, cached)
 			delete(d.activeByPair, k)
 		}
 	}
 	d.activePairs = active
 	d.mu.Unlock()
+
+	if d.queries != nil {
+		for _, sep := range separated {
+			if _, err := d.queries.TransitionAlertStatus(ctx, db.TransitionAlertStatusParams{
+				ID:     sep.AlertID,
+				Status: "resolved",
+			}); err == nil {
+				_ = d.queries.InsertAuditLog(ctx, db.InsertAuditLogParams{
+					AlertID: sep.AlertID,
+					Action:  "auto_resolved",
+					Actor:   "system",
+					Note:    "Objects separated beyond conjunction threshold",
+				})
+			}
+		}
+	}
 
 	return EvaluateResult{
 		Positions:     positions,

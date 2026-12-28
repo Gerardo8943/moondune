@@ -10,7 +10,7 @@ interface AlertsPanelProps {
   lang: Lang;
   activePairs: ActivePair[];
   refreshSignal: number;
-  onSelectSatellite: (noradId: number) => void;
+  onSelectAlertPair: (satA: number, satB: number) => void;
 }
 
 type StatusFilter = "" | AlertStatus;
@@ -19,7 +19,7 @@ export function AlertsPanel({
   lang,
   activePairs,
   refreshSignal,
-  onSelectSatellite,
+  onSelectAlertPair,
 }: AlertsPanelProps) {
   const t = HUD_COPY[lang];
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("");
@@ -157,25 +157,39 @@ export function AlertsPanel({
 
               const logs = auditLogs[alert.id];
               const isExpanded = expandedAuditId === alert.id;
+              const isLiveNow = activePairs.some(
+                (p) => p.sat_a === alert.sat_a_norad_id && p.sat_b === alert.sat_b_norad_id
+              );
 
               return (
                 <li
                   key={alert.id}
                   className={`border p-2.5 ${
-                    alert.status === "open"
-                      ? "border-[#FF2A2A]/60 bg-[#FF2A2A]/10"
-                      : "border-[#1A2332] bg-[#05070A]/75"
+                    isLiveNow
+                      ? "border-[#FF2A2A] bg-[#FF2A2A]/15"
+                      : alert.status === "open"
+                        ? "border-[#FF2A2A]/60 bg-[#FF2A2A]/10"
+                        : "border-[#1A2332] bg-[#05070A]/75"
                   }`}
                 >
                   <div className="flex items-start justify-between gap-2">
                     <button
                       type="button"
-                      onClick={() => onSelectSatellite(alert.sat_a_norad_id)}
+                      onClick={() => onSelectAlertPair(alert.sat_a_norad_id, alert.sat_b_norad_id)}
                       className="font-display truncate text-left text-xs font-semibold text-[#E2E8F0] hover:text-[#00FF66]"
                     >
                       {alert.sat_a_name} ↔ {alert.sat_b_name}
                     </button>
                     <div className="flex shrink-0 items-center gap-1">
+                      <span
+                        className={`border px-1 py-0.5 font-hud text-[9px] font-semibold tracking-[0.12em] ${
+                          isLiveNow
+                            ? "border-[#FF2A2A] bg-[#FF2A2A]/20 text-[#FF2A2A]"
+                            : "border-[#475569]/60 text-[#475569]"
+                        }`}
+                      >
+                        {isLiveNow ? t.liveBadge : t.historyBadge}
+                      </span>
                       {alert.is_demo && (
                         <span className="border border-[#FFB000] px-1 py-0.5 font-hud text-[9px] font-semibold tracking-[0.12em] text-[#FFB000]">
                           DEMO

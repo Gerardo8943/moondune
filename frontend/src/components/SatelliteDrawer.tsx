@@ -1,6 +1,7 @@
 "use client";
 
-import { altitudeKm, orbitRegime, TYPE_LABELS } from "@/lib/coords";
+import { altitudeKm, eciToLatLon, orbitRegime, TYPE_LABELS } from "@/lib/coords";
+import { resolveGeoLocation, type WorldGeoJSON } from "@/lib/geo";
 import { HUD_COPY, type Lang } from "@/lib/i18n";
 import type { ObjectTypeCode, SatelliteCatalogItem, SatelliteTuple } from "@/lib/types";
 import { HudPanel } from "./HudPanel";
@@ -9,14 +10,23 @@ interface SatelliteDrawerProps {
   lang: Lang;
   selectedNoradId: number | null;
   catalog: Record<number, SatelliteCatalogItem>;
+  worldGeo: WorldGeoJSON | null;
+  lastTickTs: string | null;
   liveTuple: SatelliteTuple | null;
   onClear: () => void;
+}
+
+function formatCoord(val: number, posHem: string, negHem: string): string {
+  const hem = val >= 0 ? posHem : negHem;
+  return `${Math.abs(val).toFixed(2)}° ${hem}`;
 }
 
 export function SatelliteDrawer({
   lang,
   selectedNoradId,
   catalog,
+  worldGeo,
+  lastTickTs,
   liveTuple,
   onClear,
 }: SatelliteDrawerProps) {
@@ -36,10 +46,25 @@ export function SatelliteDrawer({
 
   const info = catalog[selectedNoradId];
   const alt = liveTuple ? altitudeKm(liveTuple[1], liveTuple[2], liveTuple[3]) : null;
-  const typeLabel =
+  const typeKey =
     info?.object_type ??
     (liveTuple ? TYPE_LABELS[(liveTuple[4] as ObjectTypeCode) ?? 3] : "UNKNOWN");
-  const isCaution = typeLabel === "DEBRIS" || typeLabel === "ROCKET_BODY";
+  const typeLabel = t.objectTypes[typeKey];
+  const isCaution = typeKey === "DEBRIS" || typeKey === "ROCKET_BODY";
+  const classTextColor =
+    typeKey === "ROCKET_BODY"
+      ? "text-[#FF4DFF]"
+      : typeKey === "DEBRIS"
+        ? "text-[#FFB000]"
+        : typeKey === "PAYLOAD"
+          ? "text-[#00FF66]"
+          : "text-[#475569]";
+
+  const geoPos =
+    liveTuple && lastTickTs
+      ? eciToLatLon(liveTuple[1], liveTuple[2], liveTuple[3], lastTickTs)
+      : null;
+  const ground = geoPos ? resolveGeoLocation(geoPos.lat, geoPos.lon, worldGeo) : null;
 
   return (
     <HudPanel
@@ -55,7 +80,7 @@ export function SatelliteDrawer({
         </button>
       }
     >
-      <div className="space-y-3 p-3">
+      <div className="space-y-2.5 p-3">
         <div>
           <div className="font-mono text-[11px] tabular-nums text-[#00FF66]">
             NORAD #{selectedNoradId}
@@ -70,7 +95,7 @@ export function SatelliteDrawer({
             <dt className="font-hud text-[10px] uppercase tracking-[0.18em] text-[#475569]">
               {t.classLabel}
             </dt>
-            <dd className={`mt-0.5 ${isCaution ? "text-[#FFB000]" : "text-[#00FF66]"}`}>
+            <dd className={`mt-0.5 ${classTextColor}`}>
               {typeLabel}
             </dd>
           </div>
@@ -83,6 +108,31 @@ export function SatelliteDrawer({
             </dd>
           </div>
         </dl>
+
+        {geoPos && ground && (
+          <div className="border border-[#1A2332] bg-[#05070A]/80 p-2 font-mono text-[11px] tabular-nums">
+            <div className="mb-1 flex items-center justify-between font-hud text-[10px] uppercase tracking-[0.18em] text-[#475569]">
+              <span>{t.groundTrackLabel}</span>
+              <span className="font-mono text-[#E2E8F0]">
+                {formatCoord(geoPos.lat, "N", "S")} · {formatCoord(geoPos.lon, "E", "W")}
+              </span>
+            </div>
+            <div className="text-[#00FF66]">
+              {ground.country ? (
+                <span>
+                  {t.overLabel}: {ground.country}
+                </span>
+              ) : (
+                <span>
+                  {t.overLabel}: {ground.ocean ? t.oceans[ground.ocean] : "--"}
+                  {ground.nearestCountry && ground.nearestDistanceKm !== null
+                    ? ` · ${t.nearLabel} ${ground.nearestCountry} (${ground.nearestDistanceKm} KM)`
+                    : ""}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
 
         {liveTuple && (
           <div className="border border-[#1A2332] bg-[#05070A]/80 p-2 font-mono text-[11px] tabular-nums">

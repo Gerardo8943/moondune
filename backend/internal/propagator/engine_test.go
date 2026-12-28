@@ -53,4 +53,41 @@ func TestEnginePropagatesAndIsRaceFree(t *testing.T) {
 	if radiusKm < 6400 || radiusKm > 45000 {
 		t.Fatalf("unexpected orbital radius for %s: %.2f km", first.Name, radiusKm)
 	}
+
+	start := time.Now().UTC()
+	snapAtStart := engine.StepAt(start)
+	var expectedStart SatPosition
+	for _, p := range snapAtStart.Positions {
+		if p.NoradID == first.NoradID {
+			expectedStart = p
+			break
+		}
+	}
+
+	points, periodMin, ok := engine.PredictOrbit(first.NoradID, start, 90)
+	if !ok || len(points) != 91 || periodMin < 85 {
+		t.Fatalf("PredictOrbit failed: ok=%v len=%d period=%.2f", ok, len(points), periodMin)
+	}
+
+	// Point 0 must match the live SGP4 position at start within 1 meter (0.001 km).
+	dStart := math.Sqrt(
+		math.Pow(points[0][0]-expectedStart.X, 2) +
+			math.Pow(points[0][1]-expectedStart.Y, 2) +
+			math.Pow(points[0][2]-expectedStart.Z, 2),
+	)
+	if dStart > 0.001 {
+		t.Fatalf("orbit point[0] diverged from live position by %.6f km", dStart)
+	}
+
+	// After 1 full orbital period, the trajectory should close near point[0] (Earth rotation stays in ECI).
+	end := points[len(points)-1]
+	dClosure := math.Sqrt(
+		math.Pow(end[0]-points[0][0], 2) +
+			math.Pow(end[1]-points[0][1], 2) +
+			math.Pow(end[2]-points[0][2], 2),
+	)
+	if dClosure > 150 {
+		t.Fatalf("orbit did not close after 1 period (%.2f min): gap=%.2f km", periodMin, dClosure)
+	}
+	t.Logf("verified %s: period=%.2f min, start_err=%.6f km, 1-orbit closure_gap=%.2f km", first.Name, periodMin, dStart, dClosure)
 }

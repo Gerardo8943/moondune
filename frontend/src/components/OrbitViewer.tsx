@@ -18,6 +18,7 @@ const OrbitCanvas = dynamic(
 interface OrbitViewerProps {
   latestTickRef: React.RefObject<TickPayload | null>;
   selectedNoradId: number | null;
+  orbitPaths: Array<{ points: [number, number, number][]; color: string }>;
   visibleTypes: Record<ObjectTypeCode, boolean>;
   onSelectSatellite: (noradId: number | null) => void;
 }

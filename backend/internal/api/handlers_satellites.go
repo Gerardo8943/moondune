@@ -8,15 +8,17 @@ import (
 	"time"
 
 	db "github.com/Gerardo8943/moondune/backend/db/sqlc"
+	"github.com/Gerardo8943/moondune/backend/internal/propagator"
 	"github.com/jackc/pgx/v5"
 )
 
 type SatellitesHandler struct {
 	queries *db.Queries
+	engine  *propagator.Engine
 }
 
-func NewSatellitesHandler(queries *db.Queries) *SatellitesHandler {
-	return &SatellitesHandler{queries: queries}
+func NewSatellitesHandler(queries *db.Queries, engine *propagator.Engine) *SatellitesHandler {
+	return &SatellitesHandler{queries: queries, engine: engine}
 }
 
 type satelliteResponse struct {
@@ -47,8 +49,8 @@ func (h *SatellitesHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	if rawLimit := r.URL.Query().Get("limit"); rawLimit != "" {
 		if parsed, err := strconv.Atoi(rawLimit); err == nil && parsed > 0 {
-			if parsed > 500 {
-				parsed = 500
+			if parsed > 5000 {
+				parsed = 5000
 			}
 			limit = int32(parsed)
 		}
@@ -99,6 +101,28 @@ func (h *SatellitesHandler) GetByID(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, toSatelliteResponse(sat))
+}
+
+// GetOrbit predicts one full orbital trajectory for the requested NORAD satellite.
+func (h *SatellitesHandler) GetOrbit(w http.ResponseWriter, r *http.Request) {
+	rawID := r.PathValue("noradId")
+	noradID, err := strconv.Atoi(rawID)
+	if err != nil || noradID <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "invalid noradId")
+		return
+	}
+
+	points, periodMin, ok := h.engine.PredictOrbit(int32(noradID), time.Now().UTC(), 90)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, "satellite orbit not loaded in engine")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"norad_id":   noradID,
+		"period_min": periodMin,
+		"points":     points,
+	})
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {

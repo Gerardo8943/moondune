@@ -152,3 +152,53 @@ func (e *Engine) Count() int {
 	defer e.mu.RUnlock()
 	return len(e.catalog)
 }
+
+// OrbitPoint represents one ECI position sample (in km) along a predicted orbit.
+type OrbitPoint [3]float64
+
+// PredictOrbit propagates one full orbital period (or fallback 95m) from start in evenly spaced steps.
+func (e *Engine) PredictOrbit(noradID int32, start time.Time, steps int) ([]OrbitPoint, float64, bool) {
+	if steps < 12 {
+		steps = 72
+	}
+
+	e.mu.RLock()
+	var target *tle.LoadedTLE
+	for i := range e.catalog {
+		if int32(e.catalog[i].TLE.SatelliteNumber) == noradID {
+			item := e.catalog[i]
+			target = &item
+			break
+		}
+	}
+	e.mu.RUnlock()
+
+	if target == nil {
+		return nil, 0, false
+	}
+
+	periodMin := 95.0
+	if target.TLE.MeanMotion > 0 {
+		periodMin = 1440.0 / target.TLE.MeanMotion
+		if periodMin < 85.0 {
+			periodMin = 85.0
+		} else if periodMin > 1440.0 {
+			periodMin = 1440.0
+		}
+	}
+
+	totalDuration := time.Duration(periodMin * float64(time.Minute))
+	stepDuration := totalDuration / time.Duration(steps)
+
+	points := make([]OrbitPoint, 0, steps+1)
+	for i := 0; i <= steps; i++ {
+		t := start.UTC().Add(time.Duration(i) * stepDuration)
+		eci, err := target.TLE.FindPositionAtTime(t)
+		if err != nil {
+			continue
+		}
+		points = append(points, OrbitPoint{eci.Position.X, eci.Position.Y, eci.Position.Z})
+	}
+
+	return points, periodMin, len(points) > 1
+}

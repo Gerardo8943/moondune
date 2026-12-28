@@ -2,7 +2,9 @@
 
 import { useEffect, useState } from "react";
 import { useOrbitalStream } from "@/hooks/useOrbitalStream";
-import { fetchSatellites } from "@/lib/api";
+import { fetchSatelliteOrbit, fetchSatellites } from "@/lib/api";
+import { TYPE_COLORS } from "@/lib/coords";
+import { loadWorldGeo, type WorldGeoJSON } from "@/lib/geo";
 import { HUD_COPY, type Lang } from "@/lib/i18n";
 import type { ObjectTypeCode, SatelliteCatalogItem } from "@/lib/types";
 import { AlertsPanel } from "./AlertsPanel";
@@ -15,7 +17,12 @@ import { StatusBar } from "./StatusBar";
 export function TelemetryShell() {
   const [lang, setLang] = useState<Lang>("en");
   const [catalog, setCatalog] = useState<Record<number, SatelliteCatalogItem>>({});
+  const [worldGeo, setWorldGeo] = useState<WorldGeoJSON | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [orbitPairIds, setOrbitPairIds] = useState<number[]>([]);
+  const [orbitPaths, setOrbitPaths] = useState<
+    Array<{ points: [number, number, number][]; color: string }>
+  >([]);
   const [visibleTypes, setVisibleTypes] = useState<Record<ObjectTypeCode, boolean>>({
     0: true,
     1: true,
@@ -28,7 +35,7 @@ export function TelemetryShell() {
   const filterItems: Array<{ code: ObjectTypeCode; label: string; dotClass: string }> = [
     { code: 0, label: t.payloadLabel, dotClass: "bg-[#00FF66]" },
     { code: 1, label: t.debrisLabel, dotClass: "bg-[#FFB000]" },
-    { code: 2, label: t.rocketLabel, dotClass: "bg-[#FFB000]" },
+    { code: 2, label: t.rocketLabel, dotClass: "bg-[#FF4DFF]" },
   ];
 
   const {
@@ -44,7 +51,7 @@ export function TelemetryShell() {
 
   useEffect(() => {
     let active = true;
-    fetchSatellites(500, 0)
+    fetchSatellites(2000, 0)
       .then((res) => {
         if (!active) return;
         const map: Record<number, SatelliteCatalogItem> = {};
@@ -56,6 +63,13 @@ export function TelemetryShell() {
       .catch(() => {
         // Catalog names are optional enrichment; live stream still renders by NORAD ID.
       });
+    loadWorldGeo()
+      .then((geo) => {
+        if (active) setWorldGeo(geo);
+      })
+      .catch(() => {
+        // Geographic reverse-lookup falls back to ocean name if geojson fails.
+      });
     return () => {
       active = false;
     };
@@ -65,6 +79,61 @@ export function TelemetryShell() {
     setVisibleTypes((prev) => ({ ...prev, [code]: !prev[code] }));
   };
 
+  useEffect(() => {
+    const ids = orbitPairIds.length > 0
+      ? orbitPairIds
+      : selectedNoradId !== null
+        ? [selectedNoradId]
+        : [];
+
+    if (ids.length === 0) {
+      return;
+    }
+
+    let active = true;
+    Promise.all(ids.map((id) => fetchSatelliteOrbit(id).catch(() => null)))
+      .then((results) => {
+        if (!active) return;
+        const next: Array<{ points: [number, number, number][]; color: string }> = [];
+        for (let i = 0; i < results.length; i++) {
+          const res = results[i];
+          if (!res) continue;
+          let color: string;
+          if (ids.length === 2) {
+            color = i === 0 ? "#FF2A2A" : "#FFB000";
+          } else {
+            const objType = catalog[res.norad_id]?.object_type;
+            const code: ObjectTypeCode =
+              objType === "DEBRIS"
+                ? 1
+                : objType === "ROCKET_BODY"
+                  ? 2
+                  : objType === "PAYLOAD"
+                    ? 0
+                    : 3;
+            color = TYPE_COLORS[code];
+          }
+          next.push({ points: res.points, color });
+        }
+        setOrbitPaths(next);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedNoradId, orbitPairIds, catalog]);
+
+  const handleSelectFromGlobe = (noradId: number | null) => {
+    setOrbitPairIds([]);
+    if (noradId === null) setOrbitPaths([]);
+    selectSatellite(noradId);
+  };
+
+  const handleSelectAlertPair = (satA: number, satB: number) => {
+    setOrbitPairIds([satA, satB]);
+    selectSatellite(satA);
+  };
+
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-[#05070A] text-[#E2E8F0]">
       {/* Full-viewport 3D orbital radar layer */}
@@ -72,8 +141,9 @@ export function TelemetryShell() {
         <OrbitViewer
           latestTickRef={latestTickRef}
           selectedNoradId={selectedNoradId}
+          orbitPaths={orbitPaths}
           visibleTypes={visibleTypes}
-          onSelectSatellite={selectSatellite}
+          onSelectSatellite={handleSelectFromGlobe}
         />
       </main>
 
@@ -146,15 +216,17 @@ export function TelemetryShell() {
           lang={lang}
           selectedNoradId={selectedNoradId}
           catalog={catalog}
+          worldGeo={worldGeo}
+          lastTickTs={lastTickTs}
           liveTuple={selectedTuple}
-          onClear={() => selectSatellite(null)}
+          onClear={() => handleSelectFromGlobe(null)}
         />
 
         <AlertsPanel
           lang={lang}
           activePairs={activePairs}
           refreshSignal={refreshSignal}
-          onSelectSatellite={selectSatellite}
+          onSelectAlertPair={handleSelectAlertPair}
         />
       </aside>
     </div>

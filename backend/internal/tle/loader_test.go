@@ -32,7 +32,20 @@ func TestLoadFromSeedFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFromFile failed: %v", err)
 	}
-	if len(items) == 0 {
-		t.Fatal("expected at least 1 satellite from seed_tle.txt")
+	if len(items) < 100 {
+		t.Fatalf("expected combined seed catalog with debris (>100 objects), got %d", len(items))
+	}
+
+	var hasPayload, hasDebris bool
+	for _, item := range items {
+		if item.ObjectType == "PAYLOAD" {
+			hasPayload = true
+		}
+		if item.ObjectType == "DEBRIS" {
+			hasDebris = true
+		}
+	}
+	if !hasPayload || !hasDebris {
+		t.Fatalf("expected both PAYLOAD and DEBRIS in seed_tle.txt (payload=%v debris=%v)", hasPayload, hasDebris)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	db "github.com/Gerardo8943/moondune/backend/db/sqlc"
 	"github.com/akhenakh/sgp4"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // LoadedTLE pairs a parsed SGP4 TLE with its raw lines and inferred object type.
@@ -28,6 +29,8 @@ func ParseCatalog(raw, defaultType string) ([]LoadedTLE, error) {
 		defaultType = "PAYLOAD"
 	}
 
+	// Strip optional UTF-8 BOM from files written on Windows.
+	raw = strings.TrimPrefix(raw, "\uFEFF")
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	rawLines := strings.Split(normalized, "\n")
 
@@ -108,40 +111,76 @@ func LoadFromFile(path, defaultType string) ([]LoadedTLE, error) {
 	return ParseCatalog(string(data), defaultType)
 }
 
-// FetchOrFallback fetches TLE data from remoteURL and falls back to fallbackPath if offline or on error.
-func FetchOrFallback(ctx context.Context, remoteURL, fallbackPath, defaultType string) ([]LoadedTLE, string, error) {
-	if remoteURL != "" {
-		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
+// FetchManyOrFallback fetches and merges TLE snapshots from multiple URLs, deduplicating by NORAD ID,
+// and falls back to fallbackPath if offline or all remote fetches fail.
+func FetchManyOrFallback(ctx context.Context, remoteURLs []string, fallbackPath string) ([]LoadedTLE, string, error) {
+	client := &http.Client{Timeout: 15 * time.Second}
+	seen := make(map[int]struct{})
+	merged := make([]LoadedTLE, 0, 1024)
 
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, remoteURL, nil)
-		if err == nil {
-			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-			if err == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
-					if readErr == nil {
-						if items, parseErr := ParseCatalog(string(body), defaultType); parseErr == nil && len(items) > 0 {
-							return items, "remote", nil
-						}
-					}
-				}
+	for _, u := range remoteURLs {
+		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, u, nil)
+		if err != nil {
+			cancel()
+			continue
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			continue
+		}
+
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+		resp.Body.Close()
+		cancel()
+
+		if resp.StatusCode != http.StatusOK || readErr != nil {
+			continue
+		}
+
+		defaultType := "PAYLOAD"
+		if strings.Contains(strings.ToLower(u), "debris") {
+			defaultType = "DEBRIS"
+		}
+
+		items, parseErr := ParseCatalog(string(body), defaultType)
+		if parseErr != nil {
+			continue
+		}
+
+		for _, item := range items {
+			if _, exists := seen[item.TLE.SatelliteNumber]; exists {
+				continue
 			}
+			seen[item.TLE.SatelliteNumber] = struct{}{}
+			merged = append(merged, item)
 		}
 	}
 
-	items, err := LoadFromFile(fallbackPath, defaultType)
+	if len(merged) > 0 {
+		return merged, "remote", nil
+	}
+
+	items, err := LoadFromFile(fallbackPath, "PAYLOAD")
 	if err != nil {
 		return nil, "", err
 	}
 	return items, "seed_file", nil
 }
 
-// SyncToDB upserts parsed satellites into PostgreSQL using sqlc.
-func SyncToDB(ctx context.Context, q *db.Queries, items []LoadedTLE) error {
+// SyncToDB upserts parsed satellites into PostgreSQL inside a single transaction for speed.
+func SyncToDB(ctx context.Context, pool *pgxpool.Pool, q *db.Queries, items []LoadedTLE) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin TLE sync tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	txQueries := q.WithTx(tx)
 	for _, item := range items {
-		err := q.UpsertSatellite(ctx, db.UpsertSatelliteParams{
+		err := txQueries.UpsertSatellite(ctx, db.UpsertSatelliteParams{
 			NoradID:    int32(item.TLE.SatelliteNumber),
 			Name:       item.TLE.Name,
 			ObjectType: item.ObjectType,
@@ -156,6 +195,10 @@ func SyncToDB(ctx context.Context, q *db.Queries, items []LoadedTLE) error {
 			return fmt.Errorf("upsert satellite %d (%s): %w", item.TLE.SatelliteNumber, item.TLE.Name, err)
 		}
 	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit TLE sync tx: %w", err)
+	}
 	return nil
 }
 
@@ -163,7 +206,9 @@ func SyncToDB(ctx context.Context, q *db.Queries, items []LoadedTLE) error {
 func StartPeriodicRefresh(
 	ctx context.Context,
 	interval time.Duration,
-	remoteURL, fallbackPath string,
+	remoteURLs []string,
+	fallbackPath string,
+	pool *pgxpool.Pool,
 	q *db.Queries,
 	onUpdate func([]LoadedTLE, string, error),
 ) {
@@ -175,14 +220,14 @@ func StartPeriodicRefresh(
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				items, source, err := FetchOrFallback(ctx, remoteURL, fallbackPath, "PAYLOAD")
+				items, source, err := FetchManyOrFallback(ctx, remoteURLs, fallbackPath)
 				if err != nil {
 					if onUpdate != nil {
 						onUpdate(nil, "", err)
 					}
 					continue
 				}
-				if err := SyncToDB(ctx, q, items); err != nil {
+				if err := SyncToDB(ctx, pool, q, items); err != nil {
 					if onUpdate != nil {
 						onUpdate(nil, source, err)
 					}
